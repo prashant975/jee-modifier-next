@@ -1,6 +1,10 @@
 import { NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth/next';
+import { getToken } from 'next-auth/jwt';
 import { authOptions } from '@/lib/auth';
+import { checkAllowed, geminiGenerate, UsageSession } from '@/pw_access.js';
+
+export const maxDuration = 300;
 
 // ─── JEE System Instruction ──────────────────────────────────────────────────
 const SYSTEM_INSTRUCTION_JEE = `
@@ -274,156 +278,208 @@ const RESPONSE_SCHEMA = {
   }
 };
 
+const MODEL = 'gemini-2.5-pro';
+
+const SAFETY_SETTINGS = [
+  { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
+  { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' },
+  { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE' },
+  { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' }
+];
+
+const COUNT_PROMPT = "Analyze the uploaded Question Paper and Solution Paper. How many distinct questions are there? Return ONLY the integer number.";
+
+function geminiSystemInstruction(text: string) {
+  return { parts: [{ text }] };
+}
+
+function getGeminiText(response: any): string {
+  if (typeof response?.text === 'string') return response.text;
+  const parts = response?.candidates?.[0]?.content?.parts;
+  if (Array.isArray(parts)) {
+    return parts.map((part: any) => part?.text || '').join('');
+  }
+  return '';
+}
+
+function getUsage(proxyResponse: any, providerResponse: any) {
+  return {
+    tokens_input: proxyResponse?.usage?.tokens_in ?? providerResponse?.usageMetadata?.promptTokenCount ?? 0,
+    tokens_output: proxyResponse?.usage?.tokens_out ?? providerResponse?.usageMetadata?.candidatesTokenCount ?? 0,
+  };
+}
+
+function processBatchResults(rawData: any[]) {
+  return rawData.map((q: any) => {
+    const optionsMap: Record<string, string> = {};
+    if (q.optionsList && Array.isArray(q.optionsList)) {
+      q.optionsList.forEach((opt: any) => {
+        if (opt.key && opt.value) optionsMap[opt.key] = opt.value;
+      });
+    } else if (q.options && typeof q.options === 'object') {
+      Object.entries(q.options).forEach(([k, v]) => {
+        optionsMap[k] = v as string;
+      });
+    }
+    return {
+      originalIndex: q.originalIndex,
+      questionText: q.questionText,
+      type: q.type,
+      options: Object.keys(optionsMap).length > 0 ? optionsMap : undefined,
+      answer: q.answer,
+      solution: q.solution,
+      diagramNote: q.diagramNote
+    };
+  });
+}
+
 export async function POST(req: Request) {
+  let usageSession: any = null;
+  let usageFlushed = false;
+
   try {
-    // 1. Check for valid user session (Protect the API Key)
     const session = await getServerSession(authOptions);
-    if (!session) {
+    if (!session?.user?.email) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      return NextResponse.json({ error: 'Missing API Key in Environment Variables' }, { status: 500 });
+    const nextAuthToken = await getToken({ req: req as any, secret: process.env.NEXTAUTH_SECRET });
+    const googleToken = typeof (nextAuthToken as any)?.googleToken === 'string'
+      ? (nextAuthToken as any).googleToken
+      : '';
+
+    if (!googleToken) {
+      return NextResponse.json({ error: 'Missing Google token; please sign in again.' }, { status: 401 });
     }
 
-    // Determine the Vertex AI URL provided by the user
-    const VERTEX_URL = `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-pro:generateContent?key=${apiKey}`;
+    if (!(await checkAllowed(googleToken))) {
+      return NextResponse.json({ error: 'Not authorized for this app.' }, { status: 403 });
+    }
 
     const body = await req.json();
-    const { action, qPart, sPart, startIndex, batchSize, subject = 'jee' } = body;
-
-    const systemInstruction = getSystemInstruction(subject);
-
-    // Helper function to build the payload for the direct REST call to Vertex AI
-    const makeVertexCall = async (promptText: string, includeSchema = false) => {
-      const payload = {
-        systemInstruction: {
-          parts: [{ text: systemInstruction }]
-        },
-        safetySettings: [
-          { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
-          { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
-          { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
-          { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" }
-        ],
-        contents: [
-          {
-            role: "user",
-            parts: [
-              {
-                inlineData: {
-                  data: qPart.inlineData.data,
-                  mimeType: qPart.inlineData.mimeType
-                }
-              },
-              {
-                inlineData: {
-                  data: sPart.inlineData.data,
-                  mimeType: sPart.inlineData.mimeType
-                }
-              },
-              { text: promptText }
-            ]
-          }
-        ],
-        generationConfig: includeSchema ? {
-          responseMimeType: "application/json",
-          responseSchema: RESPONSE_SCHEMA
-        } : undefined
-      };
-
-      const res = await fetch(VERTEX_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-
-      if (!res.ok) {
-        const errorText = await res.text();
-        if (res.status === 401 || res.status === 403) {
-          throw new Error(`Gemini API Error: 401 Unauthorized. Your GEMINI_API_KEY is either missing or invalid in your Vercel Environment Variables. Please check your Vercel Project Settings.`);
-        }
-        throw new Error(`Vertex AI Error: ${res.status} ${res.statusText} - ${errorText}`);
-      }
-
-      const data = await res.json();
-      if (data.candidates && data.candidates.length > 0) {
-        const candidate = data.candidates[0];
-        if (candidate.finishReason === "SAFETY" || candidate.finishReason === "OTHER" || candidate.finishReason === "BLOCKLIST") {
-          throw new Error(`Gemini API Error: Request blocked by Vertex AI. Finish reason: ${candidate.finishReason}`);
-        }
-        if (candidate.content?.parts?.[0]?.text) {
-          return candidate.content.parts[0].text;
-        }
-      }
-      if (data.error) {
-        throw new Error(`Gemini API Error: ${data.error.message || JSON.stringify(data.error)}`);
-      }
-
-      throw new Error(`Vertex AI returned unexpected success payload: ${JSON.stringify(data)}`);
-    };
-
-    // Action 1: Count questions
-    if (action === 'count') {
-      const payloadText = "Analyze the uploaded Question Paper and Solution Paper. How many distinct questions are there? Return ONLY the integer number.";
-      const text = await makeVertexCall(payloadText, false);
-      console.log("Count Response string:", text);
-      const cleanText = text.replace(/["']/g, '');
-      const count = parseInt(cleanText.match(/\d+/)?.[0] || "0", 10);
-
-      if (count === 0) {
-        throw new Error(`Failed to parse an integer from Vertex AI response. Raw Response String was: "${text}"`);
-      }
-
-      return NextResponse.json({ count });
+    const { action, subject = 'jee', filename = '' } = body;
+    if (action !== 'process') {
+      return NextResponse.json({ error: 'Invalid action' }, { status: 400 });
     }
 
-    // Action 2: Process a batch
-    if (action === 'batch') {
-      const prompt = getBatchPrompt(subject, startIndex, startIndex + batchSize - 1);
-      const jsonText = await makeVertexCall(prompt, true);
+    const { qPdfBase64, qMime, sPdfBase64, sMime } = body;
+    if (!qPdfBase64 || !sPdfBase64) {
+      return NextResponse.json({ error: 'Missing PDF data' }, { status: 400 });
+    }
 
+    const systemInstruction = getSystemInstruction(subject);
+    const inputUnit = 'No. of questions';
+    usageSession = new UsageSession(googleToken, { filename, input_unit: inputUnit, count: null });
+
+    const initialUserTurn = {
+      role: 'user',
+      parts: [
+        { inlineData: { data: qPdfBase64, mimeType: qMime || 'application/pdf' } },
+        { inlineData: { data: sPdfBase64, mimeType: sMime || 'application/pdf' } },
+        { text: COUNT_PROMPT }
+      ]
+    };
+
+    const countProxyResponse = await geminiGenerate(googleToken, {
+      model: MODEL,
+      request: {
+        contents: [initialUserTurn],
+        systemInstruction: geminiSystemInstruction(systemInstruction),
+        safetySettings: SAFETY_SETTINGS,
+      },
+      filename,
+      input_unit: inputUnit,
+      session: usageSession,
+    });
+
+    const countProviderResponse = countProxyResponse.result;
+    const countText = getGeminiText(countProviderResponse);
+    console.log("Count Response string:", countText);
+    const cleanCountText = countText.replace(/["']/g, '');
+    const totalQuestions = parseInt(cleanCountText.match(/\d+/)?.[0] || "0", 10);
+
+    if (totalQuestions === 0) {
+      throw new Error(`Failed to parse an integer from Gemini response. Raw Response String was: "${countText}"`);
+    }
+
+    usageSession.count = totalQuestions;
+
+    let history = [
+      initialUserTurn,
+      { role: 'model', parts: [{ text: countText }] }
+    ];
+    const allResults: any[] = [];
+    let modelUsed = countProxyResponse.model || MODEL;
+    let usage = getUsage(countProxyResponse, countProviderResponse);
+
+    const BATCH_SIZE = 5;
+    let currentIndex = 1;
+
+    while (currentIndex <= totalQuestions) {
+      const userTurn = {
+        role: 'user',
+        parts: [{ text: getBatchPrompt(subject, currentIndex, Math.min(currentIndex + BATCH_SIZE - 1, totalQuestions)) }]
+      };
+
+      const contents = [...history, userTurn];
+      const batchProxyResponse = await geminiGenerate(googleToken, {
+        model: MODEL,
+        request: {
+          contents,
+          systemInstruction: geminiSystemInstruction(systemInstruction),
+          safetySettings: SAFETY_SETTINGS,
+          generationConfig: {
+            responseMimeType: 'application/json',
+            responseSchema: RESPONSE_SCHEMA,
+          }
+        },
+        filename,
+        input_unit: inputUnit,
+        count: totalQuestions as any,
+        session: usageSession,
+      });
+
+      const batchProviderResponse = batchProxyResponse.result;
+      const jsonText = getGeminiText(batchProviderResponse) || '[]';
       let cleanJson = jsonText;
       const firstBracket = jsonText.indexOf('[');
       const lastBracket = jsonText.lastIndexOf(']');
-
       if (firstBracket !== -1 && lastBracket !== -1) {
         cleanJson = jsonText.substring(firstBracket, lastBracket + 1);
       }
 
       const rawData = JSON.parse(cleanJson);
+      const processed = processBatchResults(rawData);
+      allResults.push(...processed);
 
-      const processed = rawData.map((q: any) => {
-        const optionsMap: Record<string, string> = {};
-        if (q.optionsList && Array.isArray(q.optionsList)) {
-          q.optionsList.forEach((opt: any) => {
-            if (opt.key && opt.value) optionsMap[opt.key] = opt.value;
-          });
-        } else if (q.options && typeof q.options === 'object') {
-          Object.entries(q.options).forEach(([k, v]) => {
-            optionsMap[k] = v as string;
-          });
-        }
+      history = [
+        ...contents,
+        { role: 'model', parts: [{ text: jsonText }] }
+      ];
 
-        return {
-          originalIndex: q.originalIndex,
-          questionText: q.questionText,
-          type: q.type,
-          options: Object.keys(optionsMap).length > 0 ? optionsMap : undefined,
-          answer: q.answer,
-          solution: q.solution,
-          diagramNote: q.diagramNote
-        };
-      });
+      const batchUsage = getUsage(batchProxyResponse, batchProviderResponse);
+      usage.tokens_input += batchUsage.tokens_input;
+      usage.tokens_output += batchUsage.tokens_output;
+      modelUsed = batchProxyResponse.model || modelUsed;
 
-      return NextResponse.json({ results: processed });
+      currentIndex += BATCH_SIZE;
     }
 
-    return NextResponse.json({ error: 'Invalid action' }, { status: 400 });
+    await usageSession.flush();
+    usageFlushed = true;
 
+    return NextResponse.json({
+      count: totalQuestions,
+      results: allResults,
+      model: modelUsed,
+      usage,
+    });
   } catch (error: any) {
     console.error("API Generate Error:", error);
     return NextResponse.json({ error: error.message || "Internal Server Error" }, { status: 500 });
+  } finally {
+    if (usageSession && !usageFlushed) {
+      await usageSession.flush();
+    }
   }
 }

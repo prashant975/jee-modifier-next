@@ -153,73 +153,33 @@ export default function Home() {
   const processSingleJob = async (job: PaperJob) => {
     updateJob(job.id, {
       status: 'processing',
-      progress: { ...job.progress, currentAction: 'Calling Secure API: Analyzing PDFs...' }
+      progress: { ...job.progress, currentAction: 'Submitting PDFs to PW proxy and processing questions...' }
     });
 
     try {
-      // 1. Get Count via Next.js Backend API
-      const countData = await safeApiFetch({
-        action: 'count',
+      const processData = await safeApiFetch({
+        action: 'process',
         subject: job.subject,
-        qPart: { inlineData: job.qFileBase64 },
-        sPart: { inlineData: job.sFileBase64 }
+        filename: job.name,
+        qPdfBase64: job.qFileBase64.data,
+        qMime: job.qFileBase64.mimeType,
+        sPdfBase64: job.sFileBase64.data,
+        sMime: job.sFileBase64.mimeType,
       });
 
-      const totalQ = countData.count;
-
+      const totalQ = processData.count;
       if (!totalQ || totalQ === 0) {
         throw new Error("Could not detect any questions. Please ensure the PDF is clear.");
       }
 
       updateJob(job.id, {
-        progress: {
-          ...job.progress, totalQuestions: totalQ, processedCount: 0,
-          currentAction: `Found ${totalQ} questions. Starting batch processing...`
-        }
-      });
-
-      // 2. Process Batches via Next.js Backend API
-      const BATCH_SIZE = 5;
-      let currentIdx = 1;
-
-      while (currentIdx <= totalQ) {
-        updateJob(job.id, (j) => ({
-          progress: {
-            ...j.progress,
-            currentAction: `Processing questions ${currentIdx} to ${Math.min(currentIdx + BATCH_SIZE - 1, totalQ)} via API...`
-          }
-        }));
-
-        const batchData = await safeApiFetch({
-          action: 'batch',
-          subject: job.subject,
-          startIndex: currentIdx,
-          batchSize: BATCH_SIZE,
-          qPart: { inlineData: job.qFileBase64 },
-          sPart: { inlineData: job.sFileBase64 }
-        });
-
-        if (!batchData.results) throw new Error('Batch failed: no results returned');
-
-        const batchResults = batchData.results || [];
-
-        updateJob(job.id, (j) => ({
-          questions: [...j.questions, ...batchResults],
-          progress: {
-            ...j.progress,
-            processedCount: Math.min(j.progress.processedCount + batchResults.length, totalQ)
-          }
-        }));
-
-        currentIdx += BATCH_SIZE;
-        // Rate limit delay to prevent Vercel hobby limits
-        await new Promise(r => setTimeout(r, 1000));
-      }
-
-      updateJob(job.id, {
+        questions: processData.results || [],
         status: 'completed',
         progress: {
-          totalQuestions: totalQ, processedCount: totalQ, currentAction: 'Processing Complete!', isComplete: true
+          totalQuestions: totalQ,
+          processedCount: (processData.results || []).length,
+          currentAction: 'Processing Complete!',
+          isComplete: true
         }
       });
 
@@ -271,7 +231,7 @@ export default function Home() {
         <div className="p-6 border-b border-slate-100 flex justify-between items-start">
           <div>
             <h1 className="text-2xl font-bold text-slate-800 flex items-center gap-2">
-              <span className="text-primary text-3xl">∑</span> Exam Modifier
+              <span className="text-primary text-3xl">∑</span> Question Modifier
             </h1>
             <p className="text-xs text-slate-500 mt-1">Next.js Secure Variant Generator</p>
           </div>
